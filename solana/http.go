@@ -196,9 +196,9 @@ func (node *Node) httpDeployAssets(w http.ResponseWriter, r *http.Request, param
 	var assets []*store.ExternalAsset
 	now := time.Now().UTC()
 	for _, id := range body.Assets {
-		_, err := uuid.FromString(id)
-		if err != nil {
-			common.RenderJSON(w, r, http.StatusBadRequest, map[string]any{"error": "id"})
+		valid := validUuid(id)
+		if !valid {
+			common.RenderJSON(w, r, http.StatusBadRequest, map[string]any{"error": "invalid id"})
 			return
 		}
 		old, err := node.store.ReadExternalAsset(ctx, id)
@@ -379,4 +379,12 @@ func buildSystemCallViews(calls []*store.SystemCall) []map[string]any {
 		vs[i] = buildSystemCallView(c)
 	}
 	return vs
+}
+
+func validUuid(id string) bool {
+	uuid, err := uuid.FromString(id)
+	if err != nil {
+		return false
+	}
+	return id == uuid.String()
 }
