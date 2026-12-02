@@ -9,7 +9,7 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/MixinNetwork/bot-api-go-client/v3"
+	"github.com/MixinNetwork/bot-api-go-client/v4"
 	solanaApp "github.com/MixinNetwork/computer/apps/solana"
 	"github.com/MixinNetwork/computer/store"
 	mc "github.com/MixinNetwork/mixin/common"

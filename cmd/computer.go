@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/MixinNetwork/bot-api-go-client/v3"
+	"github.com/MixinNetwork/bot-api-go-client/v4"
 	"github.com/MixinNetwork/computer/config"
 	computer "github.com/MixinNetwork/computer/solana"
 	"github.com/MixinNetwork/safe/common"

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	bot "github.com/MixinNetwork/bot-api-go-client/v3"
+	bot "github.com/MixinNetwork/bot-api-go-client/v4"
 	"github.com/MixinNetwork/safe/common"
 	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/require"
