@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -27,20 +28,33 @@ const (
 	maxIconDimension = 4096
 	maxIconPixels    = 4 << 20
 	imageHost        = "images.mixin.one"
+	kernelHost       = "kernel.mixin.dev"
 )
 
-func readImageFromUrl(ctx context.Context, url string) (*image.NRGBA, error) {
-	if strings.HasSuffix(url, "=s128") {
-		url = strings.TrimSuffix(url, "=s128") + "=s512"
+func validateIconURL(u *url.URL) error {
+	if u == nil || u.Scheme != "https" || u.User != nil {
+		return fmt.Errorf("icon URL must originate from https://%s or https://%s", imageHost, kernelHost)
+	}
+	switch u.Host {
+	case imageHost, kernelHost:
+		return nil
+	default:
+		return fmt.Errorf("icon URL must originate from https://%s or https://%s", imageHost, kernelHost)
+	}
+}
+
+func readImageFromUrl(ctx context.Context, iconURL string) (*image.NRGBA, error) {
+	if strings.HasSuffix(iconURL, "=s128") {
+		iconURL = strings.TrimSuffix(iconURL, "=s128") + "=s512"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, iconURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	if req.URL.Scheme != "https" || req.URL.Host != imageHost || req.URL.User != nil {
-		return nil, fmt.Errorf("icon URL must originate from https://images.mixin.one")
+	if err := validateIconURL(req.URL); err != nil {
+		return nil, err
 	}
 	// RoundTrip performs one request without following redirects to another origin.
 	res, err := http.DefaultTransport.RoundTrip(req)
