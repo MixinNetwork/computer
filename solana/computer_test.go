@@ -1196,7 +1196,7 @@ func testBuildNode(ctx context.Context, require *require.Assertions, root string
 	require.Nil(err)
 	group.EnableDebug()
 
-	node := NewNode(kd, group, nil, &conf, nil, nil)
+	node := NewNode(kd, group, md, nil, &conf, nil, nil)
 	group.AttachWorker(node.conf.AppId, node)
 	return node, md
 }

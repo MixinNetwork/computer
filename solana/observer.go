@@ -587,26 +587,33 @@ func (node *Node) handleWithdrawalsFee(ctx context.Context) error {
 }
 
 func (node *Node) handleUnconfirmedWithdrawals(ctx context.Context) error {
-	start := node.ReadPropertyAsTime(ctx, store.WithdrawalConfirmRequestTimeKey)
-	txs := node.group.ListConfirmedWithdrawalTransactionsAfter(ctx, start, 100)
-	for _, tx := range txs {
-		if !tx.WithdrawalHash.Valid {
-			return fmt.Errorf("invalid withdrawal hash: %s", tx.TraceId)
-		}
-		cid := uuid.Must(uuid.FromString(tx.Memo)).String()
-		call, err := node.store.ReadSystemCallByRequestId(ctx, cid, common.RequestStatePending)
-		if err != nil || call == nil {
-			return fmt.Errorf("store.ReadSystemCallByRequestId(%s %d) => %v %v", cid, common.RequestStatePending, call, err)
-		}
-
-		err = node.store.WriteConfirmedWithdrawal(ctx, &store.ConfirmedWithdrawal{
-			Hash:      tx.WithdrawalHash.String,
-			TraceId:   tx.TraceId,
-			CallId:    call.RequestId,
-			CreatedAt: tx.UpdatedAt,
-		})
+	calls, err := node.store.ListPendingWithdrawalCalls(ctx)
+	if err != nil {
+		return err
+	}
+	for _, call := range calls {
+		ids, err := node.store.ListUnconfirmedWithdrawalIds(ctx, call)
 		if err != nil {
 			return err
+		}
+		for _, id := range ids {
+			tx, err := node.mtgStore.ReadTransactionByTraceId(ctx, id)
+			if err != nil {
+				return err
+			}
+			if tx == nil || tx.State != mtg.TransactionStateSnapshot || !tx.WithdrawalHash.Valid || tx.WithdrawalHash.String == "" {
+				continue
+			}
+
+			err = node.store.WriteConfirmedWithdrawal(ctx, &store.ConfirmedWithdrawal{
+				Hash:      tx.WithdrawalHash.String,
+				TraceId:   tx.TraceId,
+				CallId:    call.RequestId,
+				CreatedAt: tx.UpdatedAt,
+			})
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil

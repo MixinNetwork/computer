@@ -544,6 +544,13 @@ func (s *SQLite3Store) ListUnconfirmedSystemCalls(ctx context.Context) ([]*Syste
 	return s.listSystemCallsByQuery(ctx, query, common.RequestStateInitial)
 }
 
+// ListPendingWithdrawalCalls returns pending system calls that carry
+// withdrawal trace IDs, ordered oldest-first so confirmed withdrawals are not skipped.
+func (s *SQLite3Store) ListPendingWithdrawalCalls(ctx context.Context) ([]*SystemCall, error) {
+	query := fmt.Sprintf("SELECT %s FROM system_calls WHERE state=? AND withdrawal_traces IS NOT NULL AND withdrawal_traces!='' ORDER BY created_at ASC", strings.Join(systemCallCols, ","))
+	return s.listSystemCallsByQuery(ctx, query, common.RequestStatePending)
+}
+
 func (s *SQLite3Store) ListUnsignedCalls(ctx context.Context) ([]*SystemCall, error) {
 	query := fmt.Sprintf("SELECT %s FROM system_calls WHERE state!=? AND withdrawal_traces IS NOT NULL AND signature IS NULL ORDER BY created_at ASC LIMIT 100", strings.Join(systemCallCols, ","))
 	return s.listSystemCallsByQuery(ctx, query, common.RequestStateFailed)

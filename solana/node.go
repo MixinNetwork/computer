@@ -31,6 +31,7 @@ type Node struct {
 
 	conf       *Configuration
 	group      *mtg.Group
+	mtgStore   *mtg.SQLite3Store
 	network    Network
 	mutex      *sync.Mutex
 	sessions   map[string]*MultiPartySession
@@ -42,7 +43,7 @@ type Node struct {
 	wallet *common.MixinWallet
 }
 
-func NewNode(store *store.SQLite3Store, group *mtg.Group, network Network, cf *Config, mixin *mixin.Client, wallet *common.MixinWallet) *Node {
+func NewNode(store *store.SQLite3Store, group *mtg.Group, mtgStore *mtg.SQLite3Store, network Network, cf *Config, mixin *mixin.Client, wallet *common.MixinWallet) *Node {
 	conf := cf.Computer
 	node := &Node{
 		id:          party.ID(conf.MTG.App.AppId),
@@ -50,6 +51,7 @@ func NewNode(store *store.SQLite3Store, group *mtg.Group, network Network, cf *C
 		networkName: cf.Dev.Network,
 		conf:        conf,
 		group:       group,
+		mtgStore:    mtgStore,
 		network:     network,
 		mutex:       new(sync.Mutex),
 		sessions:    make(map[string]*MultiPartySession),
