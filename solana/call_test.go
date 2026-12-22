@@ -235,7 +235,7 @@ func TestSOLConfirmationFixture(t *testing.T) {
 			require.NoError(err)
 			require.NotNil(balance)
 			require.EqualValues(1_000_000_000, *balance)
-			changes := node.buildUserBalanceChangesFromMeta(ctx, tx, result.Meta, source)
+			changes := node.buildUserBalanceChangesFromMeta(tx, result.Meta, source)
 			require.True(changes[solanaApp.SolanaEmptyAddress].Amount.IsZero())
 		}
 	}

@@ -923,7 +923,7 @@ func (node *Node) processDeposit(ctx context.Context, out *mtg.Action, restored 
 			panic(err)
 		}
 		meta = rpcTx.Meta
-		err = node.processTransactionWithAddressLookups(ctx, tx)
+		err = resolveConfirmedAddressLookups(tx, meta)
 		if err != nil {
 			panic(err)
 		}
@@ -1273,7 +1273,7 @@ func (node *Node) confirmBurnRelatedSystemCall(ctx context.Context, req *store.R
 			user.ChainAddress = "5YLSixqjK2m8ECirGaco8tHSn2Uc4aY7cLPoMSMptsgG"
 		}
 	}
-	changes := node.buildUserBalanceChangesFromMeta(ctx, tx, rpcTx.Meta, solana.MPK(user.ChainAddress))
+	changes := node.buildUserBalanceChangesFromMeta(tx, rpcTx.Meta, solana.MPK(user.ChainAddress))
 
 	var txs []*mtg.Transaction
 	var ids []string

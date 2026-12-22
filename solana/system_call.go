@@ -806,7 +806,7 @@ func (node *Node) comparePostCallWithSolanaTx(ctx context.Context, as []*Referen
 	if err != nil {
 		panic(err)
 	}
-	err = node.processTransactionWithAddressLookups(ctx, utx)
+	err = resolveConfirmedAddressLookups(utx, rpcTx.Meta)
 	if err != nil {
 		panic(err)
 	}
@@ -822,7 +822,7 @@ func (node *Node) comparePostCallWithSolanaTx(ctx context.Context, as []*Referen
 			addExpectedSystemCallMovement(expectedBurns, a)
 		}
 	}
-	cs := node.buildUserBalanceChangesFromMeta(ctx, utx, rpcTx.Meta, solana.MPK(user))
+	cs := node.buildUserBalanceChangesFromMeta(utx, rpcTx.Meta, solana.MPK(user))
 	for address, change := range cs {
 		if old := expectedTransfers[address]; old != nil {
 			old.Amount = old.Amount.Add(change.Amount)
@@ -922,9 +922,9 @@ func (node *Node) compareDepositCallWithSolanaTx(ctx context.Context, tx *solana
 	if err != nil {
 		panic(err)
 	}
-	err = node.processTransactionWithAddressLookups(ctx, dtx)
+	err = resolveConfirmedAddressLookups(dtx, rpcTx.Meta)
 	if err != nil {
-		panic(err)
+		panic(fmt.Errorf("resolve deposit transaction %s: %w", signature, err))
 	}
 	transfers, err := solanaApp.ExtractTransfersFromTransaction(ctx, dtx, rpcTx.Meta, nil)
 	if err != nil {
