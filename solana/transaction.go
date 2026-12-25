@@ -107,11 +107,31 @@ func (node *Node) buildTransactionWithReferences(ctx context.Context, act *mtg.A
 	return act.BuildTransaction(ctx, traceId, opponentAppId, assetId, amount, string(memo), receivers, threshold)
 }
 
+// confirmBurnRelatedSystemCallToGroup advances one queued observer burn call:
+// closes it once MTG finishes the underlying system call, quarantines permanent
+// on-chain mismatches so they stop retrying and unblock later same-asset burns,
+// and submits the confirmation to MTG once unspent balance is sufficient.
 func (node *Node) confirmBurnRelatedSystemCallToGroup(ctx context.Context, op *common.Operation, call *store.SystemCall) error {
+	// The underlying system call has already reached a terminal consensus state;
+	// mark the observer queue entry done to unblock subsequent burns.
 	switch call.State {
 	case common.RequestStateDone, common.RequestStateFailed:
 		err := node.store.ConfirmPendingBurnSystemCall(ctx, call.RequestId)
 		logger.Printf("store.ConfirmPendingBurnSystemCall(%s) => %v", call.RequestId, err)
+		return err
+	}
+
+	// Verify the confirmed Solana transaction locally before sending to MTG.
+	// Transient RPC errors return err to retry later; permanent mismatches move
+	// burn_system_calls to Failed (while keeping system_calls Pending) so the
+	// call stops retrying and does not block later burns for the same asset.
+	reason, err := node.checkBurnSettlementForObserver(ctx, op, call)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		err = node.store.FailPendingBurnSystemCall(ctx, call, reason)
+		logger.Printf("store.FailPendingBurnSystemCall(%s %s) => %v", call.RequestId, reason, err)
 		return err
 	}
 
@@ -121,6 +141,7 @@ func (node *Node) confirmBurnRelatedSystemCallToGroup(ctx context.Context, op *c
 	}
 	logger.Printf("store.ReadRequest(%s) => %v", op.Id, request)
 	if request == nil {
+		// Wait until MTG has enough unspent balance for the aggregated burn amounts.
 		sufficient := node.checkSufficientBalanceForBurnSystemCall(ctx, call)
 		if !sufficient {
 			logger.Printf("store.checkSufficientBalanceForBurnSystemCall(%s)", call.RequestId)
@@ -139,14 +160,49 @@ func (node *Node) confirmBurnRelatedSystemCallToGroup(ctx context.Context, op *c
 			return err
 		}
 	case common.RequestStateFailed:
-		id := common.UniqueId(op.Id, "RETRY")
-		err = node.store.UpdatePendingBurnSystemCallRequestId(ctx, call.RequestId, request.Id, id)
-		logger.Printf("store.UpdatePendingBurnSystemCallRequestId(%s %s) => %v", call.RequestId, request.Id, err)
+		ar, _, err := node.store.ReadActionResult(ctx, request.Id, request.Id)
 		if err != nil {
 			return err
 		}
+		// Non-empty compaction means MTG is compacting UTXOs and will restore and
+		// replay this same request automatically; keep waiting in the queue.
+		if ar != nil && ar.Compaction != "" {
+			return nil
+		}
+		// A failure without compaction will not be restored by MTG; quarantine
+		// the observer burn entry to avoid blocking later burns for this asset.
+		err = node.store.FailPendingBurnSystemCall(ctx, call, fmt.Sprintf("burn settlement %s: confirmation request %s failed without compaction", call.RequestId, request.Id))
+		logger.Printf("store.FailPendingBurnSystemCall(%s) => %v", call.RequestId, err)
+		return err
 	}
 	return nil
+}
+
+// checkBurnSettlementForObserver verifies the confirmed Solana transaction
+// carried in op.Extra before sending or retrying a confirmation. It returns a
+// non-empty mismatch reason for permanent settlement errors and a non-nil error
+// only for transient RPC lookup failures that should be retried later.
+func (node *Node) checkBurnSettlementForObserver(ctx context.Context, op *common.Operation, call *store.SystemCall) (string, error) {
+	records, _, err := decodeConfirmCallRecords(op.Extra)
+	if err != nil || len(records) != 1 || records[0].CallId != call.RequestId || records[0].Status != FlagConfirmCallSuccess {
+		return fmt.Sprintf("burn settlement %s: invalid confirm call extra", call.RequestId), nil
+	}
+	signature := records[0].Signature.String()
+	rpcTx, err := node.RPCGetTransaction(ctx, signature)
+	if err != nil {
+		return "", err
+	}
+	if rpcTx == nil || rpcTx.Meta == nil {
+		return "", fmt.Errorf("RPCGetTransaction(%s) => nil", signature)
+	}
+	if rpcTx.Meta.Err != nil {
+		return fmt.Sprintf("burn settlement %s: expected successful solana tx", signature), nil
+	}
+	_, _, err = node.verifyBurnSettlement(ctx, call, rpcTx, signature)
+	if err != nil {
+		return err.Error(), nil
+	}
+	return "", nil
 }
 
 func (node *Node) sendObserverTransactionToGroup(ctx context.Context, op *common.Operation, references []crypto.Hash) error {

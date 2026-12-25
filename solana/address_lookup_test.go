@@ -63,7 +63,8 @@ func TestDepositWithClosedAddressTable(t *testing.T) {
 	// Balance processing also receives unresolved transactions directly from RPC.
 	tx, err = result.Transaction.GetTransaction()
 	require.NoError(t, err)
-	changes := new(Node).buildUserBalanceChangesFromMeta(tx, result.Meta, solana.MPK(receiver))
+	changes, err := buildUserBalanceChangesFromMeta(tx, result.Meta, solana.MPK(receiver))
+	require.NoError(t, err)
 	require.Contains(t, changes, mint)
 	require.Equal(t, "0.00080139", changes[mint].Amount.String())
 }
