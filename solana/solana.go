@@ -74,17 +74,24 @@ func (node *Node) cleanupSOLBalance(ctx context.Context, call *store.SystemCall,
 		}
 		meta = result.Meta
 	}
-	index, err := confirmedTransactionAccountIndex(tx, meta, source)
+	err := resolveConfirmedAddressLookups(tx, meta)
 	if err != nil {
 		return nil, err
 	}
-	if index < 0 {
-		return nil, nil
+	accounts, err := tx.AccountMetaList()
+	if err != nil {
+		return nil, err
 	}
-	if index >= len(meta.PostBalances) {
-		return nil, fmt.Errorf("missing cleanup source balance: %s", source)
+	for index, account := range accounts {
+		if account.PublicKey != source {
+			continue
+		}
+		if index >= len(meta.PostBalances) {
+			return nil, fmt.Errorf("missing cleanup source balance: %s", source)
+		}
+		return &meta.PostBalances[index], nil
 	}
-	return &meta.PostBalances[index], nil
+	return nil, nil
 }
 
 func (node *Node) addressLookupTableLoop(ctx context.Context) {
@@ -287,12 +294,9 @@ func (node *Node) solanaProcessTransaction(ctx context.Context, tx *solana.Trans
 		exception = &user
 	}
 
-	err = node.processTransactionWithAddressLookups(ctx, tx)
+	err = resolveConfirmedAddressLookups(tx, meta)
 	if err != nil {
-		if strings.Contains(err.Error(), "get account info: not found") {
-			return nil
-		}
-		panic(err)
+		return fmt.Errorf("resolve deposit transaction %s: %w", hash, err)
 	}
 	// all balance changes from the creator account of a system call is handled in processSuccessedCall
 	// only process deposits to other user accounts here
@@ -866,7 +870,43 @@ type BalanceChange struct {
 	Decimals uint8
 }
 
-// processTransactionWithAddressLookups resolves the address lookups in the transaction.
+// Replay the addresses loaded at execution because a table may have since closed.
+func resolveConfirmedAddressLookups(tx *solana.Transaction, meta *rpc.TransactionMeta) error {
+	msg := &tx.Message
+	if msg.IsResolved() || msg.NumLookups() == 0 {
+		return nil
+	}
+	if meta == nil {
+		return fmt.Errorf("%w: missing transaction metadata", errInvalidAddressLookup)
+	}
+	writable, readonly := meta.LoadedAddresses.Writable, meta.LoadedAddresses.ReadOnly
+	wantWritable := msg.NumWritableLookups()
+	wantReadonly := msg.NumLookups() - wantWritable
+	if len(writable) != wantWritable || len(readonly) != wantReadonly {
+		return fmt.Errorf("%w: loaded addresses: got %d writable and %d readonly, want %d and %d",
+			errInvalidAddressLookup, len(writable), len(readonly), wantWritable, wantReadonly)
+	}
+
+	// ResolveLookupsWith alone leaves solana-go's AccountMetaList unavailable.
+	// Restore the referenced slots from the two ordered lists across all tables.
+	tables := make(map[solana.PublicKey]solana.PublicKeySlice)
+	for _, ref := range msg.GetAddressTableLookups() {
+		table := tables[ref.AccountKey]
+		if table == nil {
+			table = make(solana.PublicKeySlice, lookup.LOOKUP_TABLE_MAX_ADDRESSES)
+			tables[ref.AccountKey] = table
+		}
+		for _, index := range ref.WritableIndexes {
+			table[index], writable = writable[0], writable[1:]
+		}
+		for _, index := range ref.ReadonlyIndexes {
+			table[index], readonly = readonly[0], readonly[1:]
+		}
+	}
+	return resolveAddressTables(msg, tables)
+}
+
+// Unconfirmed transactions have no execution metadata and require live tables.
 func (node *Node) processTransactionWithAddressLookups(ctx context.Context, txx *solana.Transaction) error {
 	if txx.Message.IsResolved() {
 		return nil
@@ -893,7 +933,7 @@ func (node *Node) processTransactionWithAddressLookups(ctx context.Context, txx 
 	}
 	for index, info := range infos.Value {
 		if info == nil {
-			return fmt.Errorf("%w: get account info: not found", errInvalidAddressLookup)
+			return fmt.Errorf("%w: get account info %s: %w", errInvalidAddressLookup, tblKeys[index], rpc.ErrNotFound)
 		}
 		key := tblKeys[index]
 		tableContent, err := lookup.DecodeAddressLookupTableState(info.Data.GetBinary())
@@ -904,50 +944,41 @@ func (node *Node) processTransactionWithAddressLookups(ctx context.Context, txx 
 		resolutions[key] = tableContent.Addresses
 	}
 
-	if err := txx.Message.SetAddressTables(resolutions); err != nil {
+	return resolveAddressTables(&txx.Message, resolutions)
+}
+
+func resolveAddressTables(msg *solana.Message, tables map[solana.PublicKey]solana.PublicKeySlice) error {
+	err := msg.SetAddressTables(tables)
+	if err != nil {
 		return fmt.Errorf("%w: set address tables: %v", errInvalidAddressLookup, err)
 	}
 
-	if err := txx.Message.ResolveLookups(); err != nil {
+	err = msg.ResolveLookups()
+	if err != nil {
 		return fmt.Errorf("%w: resolve lookups: %v", errInvalidAddressLookup, err)
 	}
 
 	return nil
 }
 
-// Confirmed balance arrays index static keys followed by loaded writable and
-// read-only keys. The snapshot identifies them even if a lookup table closed.
-func confirmedTransactionAccountIndex(tx *solana.Transaction, meta *rpc.TransactionMeta, key solana.PublicKey) (int, error) {
-	message := &tx.Message
-	index := slices.Index(message.AccountKeys, key)
-	if message.IsResolved() || message.NumLookups() == 0 {
-		return index, nil
-	}
-	loaded := meta.LoadedAddresses
-	writable := message.NumWritableLookups()
-	if len(loaded.Writable) != writable || len(loaded.ReadOnly) != message.NumLookups()-writable {
-		return -1, fmt.Errorf("incomplete confirmed lookup addresses")
-	}
-	if index >= 0 {
-		return index, nil
-	}
-	if i := slices.Index(loaded.Writable, key); i >= 0 {
-		return len(message.AccountKeys) + i, nil
-	}
-	if i := slices.Index(loaded.ReadOnly, key); i >= 0 {
-		return len(message.AccountKeys) + writable + i, nil
-	}
-	return -1, nil
-}
-
 func buildUserBalanceChangesFromMeta(tx *solana.Transaction, meta *rpc.TransactionMeta, user solana.PublicKey) (map[string]*BalanceChange, error) {
-	index, err := confirmedTransactionAccountIndex(tx, meta, user)
+	if meta == nil {
+		return nil, fmt.Errorf("missing confirmed transaction metadata")
+	}
+	err := resolveConfirmedAddressLookups(tx, meta)
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := tx.AccountMetaList()
 	if err != nil {
 		return nil, err
 	}
 
 	changes := make(map[string]*BalanceChange)
-	if index >= 0 {
+	for index, account := range accounts {
+		if !account.PublicKey.Equals(user) {
+			continue
+		}
 		if index >= len(meta.PreBalances) || index >= len(meta.PostBalances) {
 			return nil, fmt.Errorf("missing confirmed user balance: %s", user)
 		}
@@ -957,6 +988,7 @@ func buildUserBalanceChangesFromMeta(tx *solana.Transaction, meta *rpc.Transacti
 			Amount:   change,
 			Decimals: solanaApp.SolanaDecimal,
 		}
+		break
 	}
 
 	preMap := buildBalanceMap(meta.PreTokenBalances, &user)

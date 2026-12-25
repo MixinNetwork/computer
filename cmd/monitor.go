@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/MixinNetwork/bot-api-go-client/v3"
+	"github.com/MixinNetwork/bot-api-go-client/v4"
 	"github.com/MixinNetwork/computer/apps/solana"
 	computer "github.com/MixinNetwork/computer/solana"
 	"github.com/MixinNetwork/computer/store"

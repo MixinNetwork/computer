@@ -9,7 +9,7 @@ import (
 	"math/big"
 	"strings"
 
-	"github.com/MixinNetwork/bot-api-go-client/v3"
+	"github.com/MixinNetwork/bot-api-go-client/v4"
 	solanaApp "github.com/MixinNetwork/computer/apps/solana"
 	"github.com/MixinNetwork/computer/store"
 	mc "github.com/MixinNetwork/mixin/common"
@@ -920,7 +920,7 @@ func (node *Node) processDeposit(ctx context.Context, out *mtg.Action, restored 
 			panic(err)
 		}
 		meta = rpcTx.Meta
-		err = node.processTransactionWithAddressLookups(ctx, tx)
+		err = resolveConfirmedAddressLookups(tx, meta)
 		if err != nil {
 			panic(err)
 		}
@@ -1305,9 +1305,10 @@ func (node *Node) confirmBurnRelatedSystemCall(ctx context.Context, req *store.R
 			user.ChainAddress = "5YLSixqjK2m8ECirGaco8tHSn2Uc4aY7cLPoMSMptsgG"
 		}
 	}
-	err = node.processTransactionWithAddressLookups(ctx, tx)
+	err = resolveConfirmedAddressLookups(tx, rpcTx.Meta)
 	if err != nil {
-		panic(err)
+		logger.Printf("burn settlement %s: %v", signature, err)
+		return node.failRequest(ctx, req, "")
 	}
 	changes, err := buildUserBalanceChangesFromMeta(tx, rpcTx.Meta, solana.MPK(user.ChainAddress))
 	if err != nil {

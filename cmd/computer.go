@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/MixinNetwork/bot-api-go-client/v3"
+	"github.com/MixinNetwork/bot-api-go-client/v4"
 	"github.com/MixinNetwork/computer/config"
 	computer "github.com/MixinNetwork/computer/solana"
 	"github.com/MixinNetwork/safe/common"
@@ -83,7 +83,7 @@ func ComputerBootCmd(c *cli.Context) error {
 		return err
 	}
 	defer kd.Close()
-	computer := computer.NewNode(kd, group, messenger, mc, client, mw)
+	computer := computer.NewNode(kd, group, db, messenger, mc, client, mw)
 	computer.Boot(ctx, version)
 
 	if mmc := mc.Computer.MonitorConversationId; mmc != "" {

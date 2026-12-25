@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/MixinNetwork/bot-api-go-client/v3"
+	"github.com/MixinNetwork/bot-api-go-client/v4"
 	solanaApp "github.com/MixinNetwork/computer/apps/solana"
 	"github.com/MixinNetwork/computer/store"
 	mc "github.com/MixinNetwork/mixin/common"
@@ -952,9 +952,9 @@ func (node *Node) compareDepositCallWithSolanaTx(ctx context.Context, tx *solana
 	if err != nil {
 		panic(err)
 	}
-	err = node.processTransactionWithAddressLookups(ctx, dtx)
+	err = resolveConfirmedAddressLookups(dtx, rpcTx.Meta)
 	if err != nil {
-		panic(err)
+		panic(fmt.Errorf("resolve deposit transaction %s: %w", signature, err))
 	}
 	transfers, err := solanaApp.ExtractTransfersFromTransaction(ctx, dtx, rpcTx.Meta, nil)
 	if err != nil {
