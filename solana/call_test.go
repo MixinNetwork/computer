@@ -116,6 +116,7 @@ func TestBurnSettlementConfirmation(t *testing.T) {
 				RequestId: deposit.Id, Superior: deposit.Id, RequestHash: deposit.MixinHash.String(),
 				Type: store.CallTypeDeposit, State: common.RequestStatePending,
 				Public: "00000000000000000000000000000001", MessageHash: crypto.Sha256Hash(msg).String(), Raw: tx.MustToBase64(),
+				Signature: sql.NullString{Valid: true, String: base64.StdEncoding.EncodeToString(signature[:])},
 				CreatedAt: deposit.CreatedAt,
 			}
 			if tc.postProcess {
@@ -148,8 +149,11 @@ func TestBurnSettlementConfirmation(t *testing.T) {
 			require.NoError(t, node.confirmBurnRelatedSystemCallToGroup(ctx, op, stored))
 			pending, _, err := node.store.ListPendingBurnSystemCalls(ctx)
 			require.NoError(t, err)
+			failedBurns, _, err := node.store.ListFailedBurnSystemCalls(ctx)
+			require.NoError(t, err)
 			if tc.settled {
 				require.Empty(t, pending)
+				require.Empty(t, failedBurns)
 				require.Len(t, payments, 1)
 				require.True(t, decimal.RequireFromString(payments[0].Amount).Equal(decimal.New(30, -decimals)))
 				require.EqualValues(t, common.RequestStateDone, stored.State)
@@ -159,20 +163,240 @@ func TestBurnSettlementConfirmation(t *testing.T) {
 				require.Len(t, replayed, 1)
 				require.Equal(t, payments[0].TraceId, replayed[0].TraceId)
 			} else {
-				require.Len(t, pending, 1)
-				require.Equal(t, common.UniqueId(confirm.Id, "RETRY"), pending[0].RequestId)
+				require.Empty(t, pending)
+				require.Len(t, failedBurns, 1)
+				require.Equal(t, call.RequestId, failedBurns[0].Id)
+				require.EqualValues(t, common.RequestStateFailed, failedBurns[0].State)
 				require.Empty(t, payments)
+				// Underlying call stays Pending (never Done) so settlement is not silently lost.
 				require.EqualValues(t, common.RequestStatePending, stored.State)
 				require.Empty(t, stored.GetRefundIds())
 				failed, err := node.store.ReadRequest(ctx, confirm.Id)
 				require.NoError(t, err)
 				require.EqualValues(t, common.RequestStateFailed, failed.State)
+				reason, err := node.store.ReadFailReason(ctx, call.RequestId)
+				require.NoError(t, err)
+				require.Contains(t, reason, "burn settlement ")
+				// Subsequent burns for the same asset must not be blocked.
+				nextBurn := &store.BurnSystemCall{Id: uuid.Must(uuid.NewV4()).String(), CreatedAt: failedBurns[0].CreatedAt.Add(time.Second)}
+				blocked, err := node.store.CheckPendingBurnSystemCalls(ctx, nextBurn, []string{asset.AssetId})
+				require.NoError(t, err)
+				require.False(t, blocked)
+				// Observer's signed-call loop must quarantine the failed burn call.
+				signed, err := node.store.ListSignedCalls(ctx)
+				require.NoError(t, err)
+				require.Empty(t, signed)
+				replayed, compaction := node.ProcessOutput(ctx, confirm.Output)
+				require.Empty(t, compaction)
+				require.Empty(t, replayed)
 			}
 			payments, compaction = node.processConfirmCall(ctx, newRequest(OperationTypeConfirmCall, extra))
 			require.Empty(t, payments)
 			require.Empty(t, compaction)
 		})
 	}
+}
+
+func TestObserverQuarantinesBurnMismatchBeforeSending(t *testing.T) {
+	ctx := common.EnableTestEnvironment(t.Context())
+	node, db := testBuildNode(ctx, require.New(t), t.TempDir(), 0)
+	t.Cleanup(func() {
+		require.NoError(t, node.store.Close())
+		require.NoError(t, db.Close())
+	})
+
+	requestSequence := node.conf.MTG.Genesis.Epoch
+	newRequest := func(action byte, extra []byte) *store.Request {
+		out := testBuildObserverRequest(node, uuid.Must(uuid.NewV4()).String(), action, extra)
+		requestSequence += 10
+		out.Sequence = requestSequence
+		out.TestAttachActionToGroup(node.group)
+		req, err := node.parseObserverRequest(out)
+		require.NoError(t, err)
+		require.NoError(t, node.store.WriteRequestIfNotExist(ctx, req))
+		return req
+	}
+
+	const decimals = solanaApp.AssetDecimal
+	mint, user, account := solana.PublicKey{1}, solana.PublicKey{2}, solana.PublicKey{3}
+	asset := &solanaApp.DeployedAsset{AssetId: mtg.StorageAssetId, ChainId: mtg.StorageAssetId, Address: mint.String(), Decimals: decimals}
+	deploy := newRequest(OperationTypeDeployExternalAssets, nil)
+	require.NoError(t, node.store.WriteDeployedAssetsWithRequest(ctx, deploy, []*solanaApp.DeployedAsset{asset}))
+	register := newRequest(OperationTypeAddUser, nil)
+	mix := bot.NewUUIDMixAddress([]string{uuid.Must(uuid.NewV4()).String()}, 1)
+	require.NoError(t, node.store.WriteUserWithRequest(ctx, register, "1", mix.String(), user.String(), ""))
+
+	tx, err := solana.NewTransactionBuilder().
+		SetFeePayer(user).
+		AddInstruction(token.NewBurnCheckedInstruction(30, decimals, account, mint, user, nil).Build()).
+		Build()
+	require.NoError(t, err)
+	signature := solana.Signature{7}
+	tx.Signatures = []solana.Signature{signature}
+	msg, err := tx.Message.MarshalBinary()
+	require.NoError(t, err)
+	tokenBalance := func(amount string) rpc.TokenBalance {
+		return rpc.TokenBalance{Owner: &user, Mint: mint, UiTokenAmount: &rpc.UiTokenAmount{Amount: amount, Decimals: decimals}}
+	}
+	rpcResult, err := json.Marshal(map[string]any{
+		"transaction": []string{tx.MustToBase64(), "base64"},
+		"meta": &rpc.TransactionMeta{
+			PreBalances:       make([]uint64, len(tx.Message.AccountKeys)),
+			PostBalances:      make([]uint64, len(tx.Message.AccountKeys)),
+			PreTokenBalances:  []rpc.TokenBalance{tokenBalance("100")},
+			PostTokenBalances: []rpc.TokenBalance{tokenBalance("80")},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, node.store.WriteCache(ctx, "getTransaction:"+signature.String(), hex.EncodeToString(rpcResult)))
+
+	deposit := newRequest(OperationTypeDeposit, append(user.Bytes(), signature[:]...))
+	call := &store.SystemCall{
+		RequestId: deposit.Id, Superior: deposit.Id, RequestHash: deposit.MixinHash.String(),
+		Type: store.CallTypeDeposit, State: common.RequestStatePending,
+		Public: "00000000000000000000000000000001", MessageHash: crypto.Sha256Hash(msg).String(), Raw: tx.MustToBase64(),
+		Signature: sql.NullString{Valid: true, String: base64.StdEncoding.EncodeToString(signature[:])},
+		CreatedAt: deposit.CreatedAt,
+	}
+	require.NoError(t, node.store.WriteInitialSystemCallWithRequest(ctx, deposit, call, nil))
+
+	// In production op.Id is an observer trace ID that does not match any MTG request row.
+	extra := encodeConfirmCallRecords([]confirmCallRecord{{Status: FlagConfirmCallSuccess, CallId: call.RequestId, Signature: signature}})
+	op := &common.Operation{Id: common.UniqueId(call.RequestId, "confirm-success"), Type: OperationTypeConfirmCall, Extra: extra}
+	require.NoError(t, node.store.WritePendingBurnSystemCallIfNotExists(ctx, call, op, []string{asset.AssetId}))
+
+	require.NoError(t, node.confirmBurnRelatedSystemCallToGroup(ctx, op, call))
+
+	pending, _, err := node.store.ListPendingBurnSystemCalls(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+	failedBurns, _, err := node.store.ListFailedBurnSystemCalls(ctx)
+	require.NoError(t, err)
+	require.Len(t, failedBurns, 1)
+	require.Equal(t, call.RequestId, failedBurns[0].Id)
+	stored, err := node.store.ReadSystemCallByRequestId(ctx, call.RequestId, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, common.RequestStatePending, stored.State)
+	reason, err := node.store.ReadFailReason(ctx, call.RequestId)
+	require.NoError(t, err)
+	require.Contains(t, reason, "burn settlement ")
+}
+
+func TestBurnSettlementTemporaryCompactionRetry(t *testing.T) {
+	ctx := common.EnableTestEnvironment(t.Context())
+	node, db := testBuildNode(ctx, require.New(t), t.TempDir(), 0)
+	t.Cleanup(func() {
+		require.NoError(t, node.store.Close())
+		require.NoError(t, db.Close())
+	})
+
+	requestSequence := node.conf.MTG.Genesis.Epoch
+	newRequest := func(action byte, extra []byte) *store.Request {
+		out := testBuildObserverRequest(node, uuid.Must(uuid.NewV4()).String(), action, extra)
+		requestSequence += 10
+		out.Sequence = requestSequence
+		out.TestAttachActionToGroup(node.group)
+		req, err := node.parseObserverRequest(out)
+		require.NoError(t, err)
+		require.NoError(t, node.store.WriteRequestIfNotExist(ctx, req))
+		return req
+	}
+
+	const decimals = solanaApp.AssetDecimal
+	mint, user, account := solana.PublicKey{1}, solana.PublicKey{2}, solana.PublicKey{3}
+	asset := &solanaApp.DeployedAsset{AssetId: mtg.StorageAssetId, ChainId: mtg.StorageAssetId, Address: mint.String(), Decimals: decimals}
+	deploy := newRequest(OperationTypeDeployExternalAssets, nil)
+	require.NoError(t, node.store.WriteDeployedAssetsWithRequest(ctx, deploy, []*solanaApp.DeployedAsset{asset}))
+	register := newRequest(OperationTypeAddUser, nil)
+	mix := bot.NewUUIDMixAddress([]string{uuid.Must(uuid.NewV4()).String()}, 1)
+	require.NoError(t, node.store.WriteUserWithRequest(ctx, register, "1", mix.String(), user.String(), ""))
+
+	tx, err := solana.NewTransactionBuilder().
+		SetFeePayer(user).
+		AddInstruction(token.NewBurnCheckedInstruction(30, decimals, account, mint, user, nil).Build()).
+		Build()
+	require.NoError(t, err)
+	signature := solana.Signature{9}
+	tx.Signatures = []solana.Signature{signature}
+	msg, err := tx.Message.MarshalBinary()
+	require.NoError(t, err)
+	tokenBalance := func(amount string) rpc.TokenBalance {
+		return rpc.TokenBalance{Owner: &user, Mint: mint, UiTokenAmount: &rpc.UiTokenAmount{Amount: amount, Decimals: decimals}}
+	}
+	rpcResult, err := json.Marshal(map[string]any{
+		"transaction": []string{tx.MustToBase64(), "base64"},
+		"meta": &rpc.TransactionMeta{
+			PreBalances:       make([]uint64, len(tx.Message.AccountKeys)),
+			PostBalances:      make([]uint64, len(tx.Message.AccountKeys)),
+			PreTokenBalances:  []rpc.TokenBalance{tokenBalance("100")},
+			PostTokenBalances: []rpc.TokenBalance{tokenBalance("70")},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, node.store.WriteCache(ctx, "getTransaction:"+signature.String(), hex.EncodeToString(rpcResult)))
+
+	deposit := newRequest(OperationTypeDeposit, append(user.Bytes(), signature[:]...))
+	call := &store.SystemCall{
+		RequestId: deposit.Id, Superior: deposit.Id, RequestHash: deposit.MixinHash.String(),
+		Type: store.CallTypeDeposit, State: common.RequestStatePending,
+		Public: "00000000000000000000000000000001", MessageHash: crypto.Sha256Hash(msg).String(), Raw: tx.MustToBase64(),
+		CreatedAt: deposit.CreatedAt,
+	}
+	require.NoError(t, node.store.WriteInitialSystemCallWithRequest(ctx, deposit, call, nil))
+
+	// Fund less than the burn amount to trigger temporary compaction failure.
+	_, err = testWriteOutputForNodes(ctx, []*mtg.SQLite3Store{db}, node.conf.AppId, asset.AssetId, "", "", deposit.Sequence-1, decimal.New(20, -decimals))
+	require.NoError(t, err)
+
+	extra := encodeConfirmCallRecords([]confirmCallRecord{{Status: FlagConfirmCallSuccess, CallId: call.RequestId, Signature: signature}})
+	confirm := newRequest(OperationTypeConfirmCall, extra)
+	op := &common.Operation{Id: confirm.Id, Type: OperationTypeConfirmCall, Extra: extra}
+	require.NoError(t, node.store.WritePendingBurnSystemCallIfNotExists(ctx, call, op, []string{asset.AssetId}))
+
+	payments, compaction := node.processConfirmCall(ctx, confirm)
+	require.Empty(t, payments)
+	require.Equal(t, asset.AssetId, compaction)
+
+	stored, err := node.store.ReadSystemCallByRequestId(ctx, call.RequestId, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, common.RequestStatePending, stored.State)
+	require.NoError(t, node.confirmBurnRelatedSystemCallToGroup(ctx, op, stored))
+
+	// Temporary compaction failure stays pending on the same request until MTG restores it,
+	// and keeps later same-asset burns ordered.
+	pending, _, err := node.store.ListPendingBurnSystemCalls(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, confirm.Id, pending[0].RequestId)
+	failedBurns, _, err := node.store.ListFailedBurnSystemCalls(ctx)
+	require.NoError(t, err)
+	require.Empty(t, failedBurns)
+	reason, err := node.store.ReadFailReason(ctx, call.RequestId)
+	require.NoError(t, err)
+	require.Empty(t, reason)
+	nextBurn := &store.BurnSystemCall{Id: uuid.Must(uuid.NewV4()).String(), CreatedAt: pending[0].CreatedAt.Add(time.Second)}
+	blocked, err := node.store.CheckPendingBurnSystemCalls(ctx, nextBurn, []string{asset.AssetId})
+	require.NoError(t, err)
+	require.True(t, blocked)
+
+	// Fund the remaining balance and replay after compaction; settlement succeeds and clears queue.
+	_, err = testWriteOutputForNodes(ctx, []*mtg.SQLite3Store{db}, node.conf.AppId, asset.AssetId, "", "", confirm.Sequence+1, decimal.NewFromInt(1))
+	require.NoError(t, err)
+	confirm.Sequence += 2
+	confirm.Output.Sequence = confirm.Sequence
+	confirm.Output.TestAttachActionToGroup(node.group)
+	require.NoError(t, node.store.ResetRequest(ctx, confirm.Id, confirm.Sequence))
+	payments, compaction = node.processConfirmCall(ctx, confirm)
+	require.Empty(t, compaction)
+	require.Len(t, payments, 1)
+
+	stored, err = node.store.ReadSystemCallByRequestId(ctx, call.RequestId, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, common.RequestStateDone, stored.State)
+	require.NoError(t, node.confirmBurnRelatedSystemCallToGroup(ctx, op, stored))
+	pending, _, err = node.store.ListPendingBurnSystemCalls(ctx)
+	require.NoError(t, err)
+	require.Empty(t, pending)
 }
 
 func TestConfirmUnconfirmedDeposits(t *testing.T) {

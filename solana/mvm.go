@@ -1278,7 +1278,7 @@ func (node *Node) burnAssetAmounts(ctx context.Context, burns []*token.BurnCheck
 	return totals, nil
 }
 
-func (node *Node) confirmBurnRelatedSystemCall(ctx context.Context, req *store.Request, call *store.SystemCall, rpcTx *rpc.GetTransactionResult, signature string) ([]*mtg.Transaction, string) {
+func (node *Node) verifyBurnSettlement(ctx context.Context, call *store.SystemCall, rpcTx *rpc.GetTransactionResult, signature string) (*store.User, []burnAssetAmount, error) {
 	main := call
 	if call.Superior != call.RequestId {
 		c, err := node.store.ReadSystemCallByRequestId(ctx, call.Superior, 0)
@@ -1291,11 +1291,10 @@ func (node *Node) confirmBurnRelatedSystemCall(ctx context.Context, req *store.R
 	if err != nil {
 		panic(err)
 	}
-	mix, err := bot.NewMixAddressFromString(user.MixAddress)
-	if err != nil {
-		panic(err)
-	}
 
+	if rpcTx == nil || rpcTx.Meta == nil {
+		return nil, nil, fmt.Errorf("burn settlement %s: missing confirmed transaction metadata", signature)
+	}
 	tx, err := rpcTx.Transaction.GetTransaction()
 	if err != nil {
 		panic(err)
@@ -1307,28 +1306,35 @@ func (node *Node) confirmBurnRelatedSystemCall(ctx context.Context, req *store.R
 	}
 	err = resolveConfirmedAddressLookups(tx, rpcTx.Meta)
 	if err != nil {
-		logger.Printf("burn settlement %s: %v", signature, err)
-		return node.failRequest(ctx, req, "")
+		return nil, nil, fmt.Errorf("burn settlement %s: %w", signature, err)
 	}
 	changes, err := buildUserBalanceChangesFromMeta(tx, rpcTx.Meta, solana.MPK(user.ChainAddress))
 	if err != nil {
-		logger.Printf("burn settlement %s: %v", signature, err)
-		return node.failRequest(ctx, req, "")
+		return nil, nil, fmt.Errorf("burn settlement %s: %w", signature, err)
 	}
 
 	totals, err := node.burnAssetAmounts(ctx, solanaApp.ExtractBurnsFromTransaction(ctx, tx))
 	if err != nil {
-		logger.Printf("burn settlement %s: %v", signature, err)
-		return node.failRequest(ctx, req, "")
+		return nil, nil, fmt.Errorf("burn settlement %s: %w", signature, err)
 	}
 	for _, total := range totals {
 		change := changes[total.asset.Address]
 		if change == nil || !change.Amount.Neg().Equal(total.amount) {
-			logger.Printf("burn settlement %s: mint %s burned %s with balance change %v", signature, total.asset.Address, total.amount, change)
-			// Fail only this confirmation request. The observer can retry the
-			// pending call with the same confirmed Solana transaction.
-			return node.failRequest(ctx, req, "")
+			return nil, nil, fmt.Errorf("burn settlement %s: mint %s burned %s with balance change %v", signature, total.asset.Address, total.amount, change)
 		}
+	}
+	return user, totals, nil
+}
+
+func (node *Node) confirmBurnRelatedSystemCall(ctx context.Context, req *store.Request, call *store.SystemCall, rpcTx *rpc.GetTransactionResult, signature string) ([]*mtg.Transaction, string) {
+	user, totals, err := node.verifyBurnSettlement(ctx, call, rpcTx, signature)
+	if err != nil {
+		logger.Printf("verifyBurnSettlement(%s %s) => %v", signature, call.RequestId, err)
+		return node.failRequest(ctx, req, "")
+	}
+	mix, err := bot.NewMixAddressFromString(user.MixAddress)
+	if err != nil {
+		panic(err)
 	}
 
 	var txs []*mtg.Transaction

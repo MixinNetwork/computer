@@ -571,8 +571,11 @@ func (s *SQLite3Store) ListUnsignedCalls(ctx context.Context) ([]*SystemCall, er
 }
 
 func (s *SQLite3Store) ListSignedCalls(ctx context.Context) (map[string][]*SystemCall, error) {
-	query := fmt.Sprintf("SELECT %s FROM system_calls WHERE state=? AND signature IS NOT NULL ORDER BY created_at ASC LIMIT 100", strings.Join(systemCallCols, ","))
-	calls, err := s.listSystemCallsByQuery(ctx, query, common.RequestStatePending)
+	query := fmt.Sprintf(`SELECT %s FROM system_calls
+WHERE state=? AND signature IS NOT NULL
+AND NOT EXISTS (SELECT 1 FROM burn_system_calls WHERE call_id=system_calls.id AND state=?)
+ORDER BY created_at ASC LIMIT 100`, strings.Join(systemCallCols, ","))
+	calls, err := s.listSystemCallsByQuery(ctx, query, common.RequestStatePending, common.RequestStateFailed)
 	if err != nil {
 		return nil, err
 	}

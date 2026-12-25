@@ -159,13 +159,25 @@ func bundleComputerState(ctx context.Context, node *computer.Node, mixin *mixin.
 		state = state + fmt.Sprintf("💍 Payer %s Balance: %s SOL\n", node.SolanaPayer(), b)
 
 		limit := mc.NewIntegerFromString("0.5")
-		if node.Prod() && (xinBalance.Cmp(limit) < 0 || solBalance.Cmp(limit) < 0 || mc.NewIntegerFromString(b).Cmp(limit) < 0) {
-			state = state + "@40518661\n"
-		}
+		alert := node.Prod() && (xinBalance.Cmp(limit) < 0 || solBalance.Cmp(limit) < 0 || mc.NewIntegerFromString(b).Cmp(limit) < 0)
 
 		state = state + "\nObserver\n"
 		_, am, err := db.ListPendingBurnSystemCalls(ctx)
+		if err != nil {
+			return "", err
+		}
 		state = state + fmt.Sprintf("💶 Pending Burn Calls: %d\n", len(am))
+		_, fam, err := db.ListFailedBurnSystemCalls(ctx)
+		if err != nil {
+			return "", err
+		}
+		if len(fam) > 0 {
+			state = state + fmt.Sprintf("🚨 Failed Burn Calls: %d\n", len(fam))
+			alert = true
+		}
+		if alert {
+			state = state + "@40518661\n"
+		}
 	}
 
 	state = state + fmt.Sprintf("\n🦷 Binary version: %s", version)

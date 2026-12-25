@@ -100,9 +100,51 @@ func (s *SQLite3Store) ConfirmPendingBurnSystemCall(ctx context.Context, callId 
 	return tx.Commit()
 }
 
+func (s *SQLite3Store) FailPendingBurnSystemCall(ctx context.Context, call *SystemCall, reason string) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer common.Rollback(tx)
+
+	now := time.Now().UTC()
+	query := "UPDATE burn_system_calls SET state=?, updated_at=? WHERE call_id=? AND state=?"
+	_, err = tx.ExecContext(ctx, query, common.RequestStateFailed, now, call.RequestId, common.RequestStateInitial)
+	if err != nil {
+		return fmt.Errorf("UPDATE burn_system_calls %v", err)
+	}
+
+	if reason != "" {
+		existed, err := s.checkExistence(ctx, tx, "SELECT reason FROM failed_calls WHERE call_id=?", call.RequestId)
+		if err != nil {
+			return err
+		}
+		if !existed {
+			vals := []any{call.RequestId, reason, now}
+			err = s.execOne(ctx, tx, buildInsertionSQL("failed_calls", []string{"call_id", "reason", "created_at"}), vals...)
+			if err != nil {
+				return fmt.Errorf("INSERT failed_calls %v", err)
+			}
+		}
+	}
+
+	return tx.Commit()
+}
+
 func (s *SQLite3Store) ListPendingBurnSystemCalls(ctx context.Context) ([]*BurnSystemCall, map[string][]string, error) {
+	return s.listBurnSystemCallsByState(ctx, common.RequestStateInitial)
+}
+
+func (s *SQLite3Store) ListFailedBurnSystemCalls(ctx context.Context) ([]*BurnSystemCall, map[string][]string, error) {
+	return s.listBurnSystemCallsByState(ctx, common.RequestStateFailed)
+}
+
+func (s *SQLite3Store) listBurnSystemCallsByState(ctx context.Context, state byte) ([]*BurnSystemCall, map[string][]string, error) {
 	query := fmt.Sprintf("SELECT %s FROM burn_system_calls WHERE state=? ORDER BY created_at ASC LIMIT 100", strings.Join(burnSystemCallCols, ","))
-	rows, err := s.db.QueryContext(ctx, query, common.RequestStateInitial)
+	rows, err := s.db.QueryContext(ctx, query, state)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -119,7 +161,7 @@ func (s *SQLite3Store) ListPendingBurnSystemCalls(ctx context.Context) ([]*BurnS
 		cs = append(cs, &c)
 		am[c.Id] = append(am[c.Id], c.AssetId)
 	}
-	return cs, am, nil
+	return cs, am, rows.Err()
 }
 
 func (s *SQLite3Store) CheckPendingBurnSystemCalls(ctx context.Context, call *BurnSystemCall, as []string) (bool, error) {
